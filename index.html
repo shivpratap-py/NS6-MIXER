@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a0d10">
+<title>NS6 Mixer</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<!-- Icons: drawn once here, then reused with <use href="#i-..."> -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-drop" viewBox="0 0 24 24"><path d="M12 3c3.2 4 6 7 6 11a6 6 0 0 1-12 0c0-4 2.800-7 6-11z"/></symbol>
+  <symbol id="i-pump" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6.500"/><circle cx="12" cy="8" r="1"/><circle cx="15.500" cy="14" r="1"/><circle cx="8.500" cy="14" r="1"/><path d="M2 12h3.500M18.500 12H22"/></symbol>
+  <symbol id="i-fan" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1.600"/><path d="M12 10.400C11 6.500 12.500 3.500 15.500 3.500c.5 3.200-1.200 5.800-3.500 6.900zM13.600 12c3.900-1 6.900.5 6.900 3.500-3.200.5-5.800-1.200-6.900-3.500zM10.400 12c1 3.900-.5 6.900-3.500 6.900-.5-3.200 1.200-5.800 3.500-6.900z"/></symbol>
+</svg>
+
+<!-- Top bar: logo, title and the connection indicator (green = ESP32 answering) -->
+<header>
+  <div class="brand">
+    <div class="logo"><svg class="ico"><use href="#i-drop"/></svg></div>
+    <div><h1>NS6 <span>MIXER</span></h1><div class="sub">Dosing &amp; mixing</div></div>
+  </div>
+  <div id="conn" class="conn"><span class="dot"></span><span id="connText">Connecting…</span></div>
+</header>
+
+<!-- Page content -->
+<main>
+  <!-- Red warning box. Hidden until the page has something to warn about. -->
+  <div id="warn" class="warn hidden"></div>
+
+  <!-- Sensor card: water state, raw reading, gauge and voltages -->
+  <section id="hero" class="card hero">
+    <div class="hero-top">
+      <h2>Turbidity sensor</h2>
+      <div id="water" class="badge">--</div>
+    </div>
+    <div class="bignum"><span id="raw">--</span><small>RAW ADC</small></div>
+    <!-- Gauge: the white dot is the raw reading (0 to 4095), the line is the threshold -->
+    <div id="gauge" class="gauge">
+      <div class="mark"></div>
+      <div id="needle" class="needle"></div>
+    </div>
+    <div class="scale"><span>IN WATER</span><span>OUT OF WATER</span></div>
+    <div class="thr">Threshold 2250 (provisional, not calibrated)</div>
+    <div class="metrics">
+      <div class="metric"><label>Pin voltage</label><b id="pinmv">--</b> <small>mV</small></div>
+      <div class="metric"><label>Sensor voltage</label><b id="sensormv">--</b> <small>mV</small></div>
+    </div>
+  </section>
+
+  <!-- Automatic cycle: press START once; the ESP32 doses, mixes and stops by itself -->
+  <section id="autoCard" class="card auto">
+    <div class="card-head"><h2>Automatic cycle</h2><div id="phase" class="phase">--</div></div>
+    <div class="timer"><b id="phaseLeft">--</b><small>seconds left in this step</small></div>
+    <div class="progress"><div id="progressFill" class="fill"></div></div>
+    <div id="cycleResult" class="result"></div>
+    <button id="cycleBtn" class="btn big" disabled>START CYCLE</button>
+  </section>
+
+  <!-- Before / After: the sensor reading when the cycle started and when it finished -->
+  <section class="card ba">
+    <h2>Before / After</h2>
+    <div class="ba-grid">
+      <div class="ba-col"><label>Before</label><b id="baBefore">--</b><small id="baBeforeMv">-- mV</small></div>
+      <div class="ba-arrow">&#8594;</div>
+      <div class="ba-col"><label>After</label><b id="baAfter">--</b><small id="baAfterMv">-- mV</small></div>
+    </div>
+    <div id="baChange" class="ba-change">Run a cycle to compare.</div>
+    <div class="ba-note">Raw ADC counts and sensor voltage, not NTU.</div>
+  </section>
+
+  <!-- Manual switches. They are locked while the automatic cycle runs. -->
+  <h2 class="sect">Manual control</h2>
+  <section class="row">
+    <div id="pumpCard" class="card">
+      <div class="card-head"><h2>Pump</h2><div class="round"><svg class="ico beat"><use href="#i-pump"/></svg></div></div>
+      <div id="pumpState" class="state">--</div>
+      <button id="pumpBtn" class="btn" disabled>TURN ON</button>
+    </div>
+    <div id="mixerCard" class="card">
+      <div class="card-head"><h2>Mixer</h2><div class="round"><svg class="ico spin"><use href="#i-fan"/></svg></div></div>
+      <div id="mixerState" class="state">--</div>
+      <button id="mixerBtn" class="btn" disabled>TURN ON</button>
+    </div>
+  </section>
+
+  <!-- Always works: tells the ESP32 to switch both outputs off -->
+  <button id="stopBtn" class="estop">EMERGENCY STOP</button>
+  <p class="note">Outputs switch OFF by themselves if this page loses contact for 8 seconds.<br>
+  Raw readings are not calibrated to NTU. Educational prototype, not for drinking-water decisions.</p>
+</main>
+
+<script>
+// Everything is wrapped in a function so our variables stay private to this page.
+(function () {
+  var THRESHOLD = 2250;   // used only to place the gauge line; the real threshold is in main.py
+  var lastOk = 0;         // time (ms) of the last good answer from the ESP32
+  var busy = false;       // true while a status request is waiting, so requests never pile up
+  var current = { pump: false, mixer: false };   // what the ESP32 last told us
+
+  // Short helpers.
+  function $(id) { return document.getElementById(id); }
+  function show(v) { return (v === undefined || v === null) ? "--" : v; }
+
+  // Send a request to the ESP32 and give back its JSON answer.
+  // It gives up after 3 seconds, so a dead connection shows up quickly.
+  function api(path, method, body) {
+    var opts = { method: method };
+    if (body) {
+      opts.headers = { "Content-Type": "application/json" };
+      opts.body = JSON.stringify(body);
+    }
+    var timeout = new Promise(function (_, reject) {
+      setTimeout(function () { reject(new Error("timeout")); }, 3000);
+    });
+    return Promise.race([fetch(path, opts), timeout]).then(function (r) {
+      if (!r.ok) { throw new Error("HTTP " + r.status); }
+      return r.json();
+    });
+  }
+
+  // Show or hide the red warning box.
+  function warn(text) {
+    var box = $("warn");
+    if (text) { box.textContent = text; box.classList.remove("hidden"); }
+    else { box.classList.add("hidden"); }
+  }
+
+  // Update one control card ("pump" or "mixer") to look ON or OFF.
+  function setOutput(prefix, on, locked) {
+    var state = $(prefix + "State");
+    var btn = $(prefix + "Btn");
+    state.textContent = on ? "ON" : "OFF";
+    state.className = "state" + (on ? " on" : "");
+    btn.textContent = on ? "TURN OFF" : "TURN ON";
+    btn.className = "btn" + (on ? " running" : "");
+    btn.disabled = locked;       // manual buttons are locked during an automatic cycle
+    $(prefix + "Card").className = "card" + (on ? " active" : "");   // "active" starts the animation
+  }
+
+  // Convert a raw reading (0 to 4095) to a position on the gauge (0 to 100 %).
+  function pct(v) { return Math.max(0, Math.min(100, v / 4095 * 100)); }
+
+  // Draw everything from the JSON the ESP32 sent.
+  // The names (raw, pin_mv, sensor_mv, water, pump, mixer, adc_warn) must match main.py.
+  function render(d) {
+    lastOk = Date.now();
+    $("raw").textContent = show(d.raw);
+    $("pinmv").textContent = show(d.pin_mv);
+    $("sensormv").textContent = show(d.sensor_mv);
+
+    // Water badge and card glow: "in" = green, "out" = amber.
+    var w = $("water");
+    var cls = d.water === "IN WATER" ? "in" : d.water === "OUT OF WATER" ? "out" : "";
+    w.textContent = show(d.water);
+    w.className = "badge " + cls;
+    $("hero").className = "card hero " + cls;
+
+    // Gauge: move the threshold line and the dot.
+    $("gauge").style.setProperty("--thr", pct(THRESHOLD) + "%");
+    $("needle").style.left = (typeof d.raw === "number" ? pct(d.raw) : 0) + "%";
+
+    // Pump and mixer cards. "=== true" avoids treating odd values as ON.
+    current.pump = d.pump === true;
+    current.mixer = d.mixer === true;
+    var auto = d.auto === true;
+    setOutput("pump", current.pump, auto);
+    setOutput("mixer", current.mixer, auto);
+
+    // Automatic cycle card: step name, seconds left, progress bar, and a short result line.
+    $("phase").textContent = show(d.phase);
+    $("phase").className = "phase" + (auto ? " run" : d.phase === "DONE" ? " done" : d.phase === "STOPPED" ? " stopped" : "");
+    $("phaseLeft").textContent = auto ? show(d.phase_left) : "--";
+    $("progressFill").style.width = (typeof d.cycle_pct === "number" ? d.cycle_pct : 0) + "%";
+    var result = "";
+    if (d.msg) { result = d.msg; }
+    $("cycleResult").textContent = result;
+
+    // Before / After card. "Before" is stored when the cycle starts, "After" when it finishes.
+    var hasBefore = typeof d.start_raw === "number";
+    var hasAfter = typeof d.end_raw === "number";
+    $("baBefore").textContent = hasBefore ? d.start_raw : "--";
+    $("baBeforeMv").textContent = (typeof d.start_mv === "number" ? d.start_mv : "--") + " mV";
+    $("baAfter").textContent = hasAfter ? d.end_raw : (auto && hasBefore ? "…" : "--");
+    $("baAfterMv").textContent = (typeof d.end_mv === "number" ? d.end_mv : "--") + " mV";
+    var change = "Run a cycle to compare.";
+    if (hasBefore && hasAfter) {
+      var diff = d.end_raw - d.start_raw;
+      var p = d.start_raw > 0 ? (diff / d.start_raw * 100) : 0;
+      change = "Change: " + (diff > 0 ? "+" : "") + diff + " counts (" + (p > 0 ? "+" : "") + p.toFixed(1) + " %)";
+    } else if (auto && hasBefore) {
+      change = "Cycle running… the After reading is taken at the end.";
+    } else if (hasBefore) {
+      change = "Cycle did not finish, so there is no After reading.";
+    }
+    $("baChange").textContent = change;
+    $("cycleBtn").textContent = auto ? "RUNNING…" : "START CYCLE";
+    $("cycleBtn").className = "btn big" + (auto ? " running" : "");
+    $("cycleBtn").disabled = auto;
+
+    warn(d.adc_warn ? "ADC pin voltage is above 3.1 V. Check the voltage divider before continuing." : "");
+  }
+
+  // Ask for the latest status. Skipped if the previous request is still waiting.
+  function poll() {
+    if (busy) { return; }
+    busy = true;
+    api("/api/status", "GET").then(render).catch(function () {}).then(function () { busy = false; });
+  }
+
+  // Tell the ESP32 we are still here. If these stop for 8 seconds, the ESP32
+  // switches off anything that was started from this page.
+  function heartbeat() {
+    api("/api/heartbeat", "POST", {}).catch(function () {});
+  }
+
+  // Send a command such as { pump: true } and redraw from the answer.
+  function control(body) {
+    api("/api/control", "POST", body).then(render).catch(function () {
+      warn("Command not confirmed. Check the connection and the real output state.");
+    });
+  }
+
+  // Show "Connected" while answers keep arriving. If they stop, show "Offline"
+  // and disable the buttons, because the real state of the outputs is unknown.
+  function checkConnection() {
+    var ok = Date.now() - lastOk < 3500;
+    $("conn").className = "conn" + (ok ? " on" : "");
+    $("connText").textContent = ok ? "Connected" : "Offline";
+    if (!ok && lastOk > 0) {
+      $("cycleBtn").disabled = true;
+      $("pumpBtn").disabled = true;
+      $("mixerBtn").disabled = true;
+      $("pumpState").textContent = "?";
+      $("mixerState").textContent = "?";
+    }
+  }
+
+  // Button clicks: toggle by sending the opposite of the current state.
+  $("cycleBtn").addEventListener("click", function () { control({ cycle: true }); });
+  $("pumpBtn").addEventListener("click", function () { control({ pump: !current.pump }); });
+  $("mixerBtn").addEventListener("click", function () { control({ mixer: !current.mixer }); });
+  $("stopBtn").addEventListener("click", function () { control({ stop: true }); });
+
+  // Timers: status every 1 s, heartbeat every 2 s, connection check every 0.5 s.
+  setInterval(poll, 1000);
+  setInterval(heartbeat, 2000);
+  setInterval(checkConnection, 500);
+  poll();   // first update immediately
+})();
+</script>
+</body>
+</html>
